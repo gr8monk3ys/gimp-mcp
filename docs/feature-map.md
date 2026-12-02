@@ -6,6 +6,10 @@ Rows were run on 2026-11-25 on a machine with no GIMP. Each tool row was reached
 
 To run the server: `uv run python gimp_mcp_server.py` (stdio MCP). `uv run` needs Python 3.12 or 3.13 for the locked `pydantic-core` wheel (`uv run --python 3.12 --frozen ...`).
 
+`uv run --python 3.12 --frozen scripts/drive <feature>` runs one row without GIMP (`--list`
+names them; a tool's feature name is the tool name). `--all` runs every row it can, and its
+`server` check fails if the served tools and the rows below differ.
+
 ## Entry points
 
 | Feature | Where | How to reach it | How to check it works |

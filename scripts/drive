@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Run features from docs/feature-map.md without GIMP.
+
+    uv run --python 3.12 --frozen scripts/drive --list
+    uv run --python 3.12 --frozen scripts/drive <feature>...
+    uv run --python 3.12 --frozen scripts/drive --all
+
+MCP tools are called through the real server over stdio, against a stand-in for the
+plugin socket on localhost:9877. That proves the tool reaches the plugin with the right
+command. It does not prove anything about what GIMP then does.
+"""
+
+import asyncio
+import base64
+import json
+import re
+import socketserver
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+REPO = Path(__file__).resolve().parent.parent
+SERVER = StdioServerParameters(
+    command=sys.executable, args=[str(REPO / "gimp_mcp_server.py")], cwd=str(REPO)
+)
+# Tools whose plugin command is not their own name.
+COMMAND = {
+    "check_server": "get_gimp_info",
+    "restart_server": "get_gimp_info",
+    "get_state_snapshot": "get_image_bitmap",
+}
+PROMPTS = {
+    "gimp_best_practices": "docs/best_practices.md",
+    "gimp_iterative_workflow": "docs/iterative_workflow.md",
+}
+SCRIPTS = ["bg_remove", "bg_remove_iterative", "agent_edit_demo"]
+NEEDS_GIMP = {
+    "plugin-menu": "the plugin's menu entries only exist inside GIMP",
+    "add-text-test": "tests/test_add_text_metadata.py needs the plugin running in GIMP",
+}
+REPLY = {
+    "status": "success",
+    "results": {"image_data": base64.b64encode(b"stand-in png").decode()},
+}
+
+received: list[str] = []
+
+
+class Plugin(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        line = self.rfile.readline()
+        if line:
+            received.append(json.loads(line)["type"])
+            self.wfile.write(json.dumps(REPLY).encode())
+
+
+class StandIn(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def mapped_tools() -> list[str]:
+    text = (REPO / "docs" / "feature-map.md").read_text(encoding="utf-8")
+    return re.findall(r"\| MCP tool `(\w+)` \|", text)
+
+
+def sample(schema: dict) -> object:
+    if "anyOf" in schema:
+        return sample(schema["anyOf"][0])
+    kind = schema.get("type")
+    values = {"string": "x", "integer": 1, "number": 1.0, "boolean": False, "object": {}}
+    if kind == "array":
+        return [sample(schema.get("items", {}))]
+    return values.get(kind, "x")
+
+
+async def check(session: ClientSession, name: str) -> None:
+    if name == "server":
+        listed = {t.name for t in (await session.list_tools()).tools}
+        mapped = set(mapped_tools())
+        assert listed == mapped, (
+            f"not in the map: {sorted(listed - mapped)}; "
+            f"mapped but not served: {sorted(mapped - listed)}"
+        )
+    elif name in PROMPTS:
+        got = (await session.get_prompt(name)).messages[0].content.text
+        want = (REPO / PROMPTS[name]).read_text(encoding="utf-8")
+        assert want.strip() in got, f"prompt does not return {PROMPTS[name]}:\n{got[:300]}"
+    elif name in SCRIPTS:
+        done = run(f"{name}.py", "--help")
+        assert done.returncode == 0 and "usage:" in done.stdout, done.stderr
+    elif name == "run-tests":
+        # With the stand-in stopped by the caller, the suite must fail on the connection.
+        done = run("run_tests.py")
+        assert "ConnectionRefusedError" in done.stdout + done.stderr, done.stdout + done.stderr
+    else:
+        tool = next(t for t in (await session.list_tools()).tools if t.name == name)
+        schema = tool.inputSchema
+        args = {k: sample(schema["properties"][k]) for k in schema.get("required", [])}
+        received.clear()
+        result = await session.call_tool(name, args)
+        text = " ".join(getattr(c, "text", "") for c in result.content)
+        assert not result.isError, text
+        want = COMMAND.get(name, name)
+        assert want in received, f"plugin received {received}, wanted {want!r}: {text}"
+        if name in ("check_server", "restart_server"):
+            assert json.loads(text)["connected"], text
+
+
+def run(script: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(REPO / script), *args],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def features() -> list[str]:
+    return ["server", *PROMPTS, *SCRIPTS, "run-tests", *NEEDS_GIMP, *mapped_tools()]
+
+
+async def drive(names: list[str]) -> int:
+    failures = skipped = 0
+    with open("/dev/null", "w") as quiet:
+        async with stdio_client(SERVER, errlog=quiet) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                for name in names:
+                    if name in NEEDS_GIMP:
+                        skipped += 1
+                        print(f"skip {name}: {NEEDS_GIMP[name]}")
+                        continue
+                    plugin = None
+                    if name != "run-tests":
+                        plugin = StandIn(("127.0.0.1", 9877), Plugin)
+                        threading.Thread(target=plugin.serve_forever, daemon=True).start()
+                    try:
+                        await check(session, name)
+                    except Exception as e:  # any crash in a feature is that feature failing
+                        failures += 1
+                        print(f"FAIL {name}: {e}")
+                    else:
+                        print(f"ok   {name}")
+                    finally:
+                        if plugin:
+                            plugin.shutdown()
+                            plugin.server_close()
+    print(f"{len(names) - skipped} features driven, {failures} failures, {skipped} need GIMP")
+    # A named feature that could not run is not a pass.
+    return 1 if failures or skipped == len(names) else 0
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["--list"]:
+        print("\n".join(features()))
+        return 0
+    names = features() if argv == ["--all"] else argv
+    if not names or any(n not in features() for n in names):
+        print(__doc__, file=sys.stderr)
+        return 2
+    return asyncio.run(drive(names))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
